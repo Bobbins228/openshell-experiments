@@ -55,7 +55,7 @@ Thanks to Roland Huss, creator of `cc-review`, and its contributors. Their revie
 
 2. **State heal** — On sandbox restart, the agent checks GitHub's review history for each pending PR. If a review was already posted by this agent (matched by the authenticated GitHub login and the current SHA), it records it locally and skips — no duplicate reviews. Human reviews on the same commit do not suppress the agent.
 
-3. **Parallel reviews** — The worker pool accepts up to three running and three waiting reviews by default. Eligible PRs beyond that capacity are reconsidered on later polls while open. Repos rotate admission priority. On the first poll with fresh state, existing open PR heads are recorded as the baseline. Set `backfill: true` on a repo to include those heads.
+3. **Parallel reviews** — The worker pool accepts one running review and up to three waiting reviews with the shipped config. Eligible PRs beyond that capacity are reconsidered on later polls while open. Repos rotate admission priority. On the first poll with fresh state, existing open PR heads are recorded as the baseline, excluding drafts when `ignore_drafts` is enabled. Set `backfill: true` on a repo to include those heads.
 4. **EnMaaS budget** — The worker reserves one request immediately before each Chat Completions API attempt, including compatibility fallback attempts. When the rolling budget is exhausted, the review is deferred without counting as a failure. The budget survives process restarts as long as the sandbox state directory is retained.
 
 4. **Subprocess isolation** — Each review runs as a separate `review.py` subprocess with `start_new_session=True`, so one review cannot leak state into another. A configurable request timeout aborts the EnMaaS call; the failure is recorded for retry on the next cycle.
@@ -158,7 +158,8 @@ review_settings:
   max_files_changed: 50
   review_timeout_seconds: 600
   max_retries: 3
-  max_concurrent_reviews: 3
+  max_concurrent_reviews: 1
+  clone_timeout_seconds: 300
   max_queued_reviews: 3
   enmaas_requests_per_hour: 10
   enmaas_max_output_tokens: null
@@ -177,9 +178,11 @@ review_settings:
 | `model` | `rits/zai-org/glm-5-3` | EnMaaS Chat Completions model ID |
 | `max_diff_lines` | `8000` | PRs with larger diffs are skipped |
 | `max_files_changed` | `50` | PRs touching more files are skipped |
-| `review_timeout_seconds` | `600` | Per-PR EnMaaS request timeout |
+| `review_timeout_seconds` | `600` | Per-PR time budget for one polling cycle |
+| `review_batch_timeout_seconds` | `1200` | Per-batch timeout, capped at the per-PR budget |
 | `max_retries` | `3` | Consecutive failures before a PR is paused |
-| `max_concurrent_reviews` | `3` | Parallel review subprocesses |
+| `max_concurrent_reviews` | `1` in the shipped config | Parallel review subprocesses. Falls back to `3` when omitted. |
+| `clone_timeout_seconds` | `300` | Timeout for the initial shallow clone and subsequent reclones. Fetch and checkout each keep a 60-second timeout. |
 | `max_queued_reviews` | `3` | Waiting reviews across watched repos |
 | `enmaas_requests_per_hour` | `10` | API attempts per rolling hour across workers sharing sandbox state |
 | `enmaas_max_output_tokens` | `null` | Uses the EnMaaS generation budget. Set a number for an explicit request cap. An absent key falls back to `4096`. |
@@ -328,14 +331,14 @@ Run `scripts/configure-providers.sh` after forwarding the gateway. It imports th
 `review_settings.review_batch_diff_chars` defaults to 48000 annotated diff
 characters per batch. Characters are a sizing estimate. The prompt also
 includes review instructions and shared context. The worker preserves file and
-hunk boundaries, splits truncated batches where possible, and posts one review
+hunk boundaries, splits timed-out or truncated batches where possible, and posts one review
 after all batches complete. A single hunk can exceed the target. Completed
 batches and split decisions are checkpointed in sandbox state so deferred
 reviews can resume. Each request counts toward the hourly EnMaaS budget.
 
 **EnMaaS request timing out mid-review**
 
-The request timeout is controlled by `review_timeout_seconds` (default 600s). EnMaaS responses stream back to avoid long idle connections; the agent logs a 30-second heartbeat and, when the endpoint provides usage metadata, logs `finish_reason` and prompt/completion/total token counts. SDK-level retries are disabled; the agent's existing per-PR retry loop handles transient failures. If reviews still consistently time out, reduce `max_diff_lines` or use smaller PRs.
+Each batch gets up to `review_batch_timeout_seconds`, capped at `review_timeout_seconds`. If the current polling cycle has too little time left to give a batch its full allowance, the worker defers the PR without charging a retry. If a batch times out, the worker splits it at file or hunk boundaries and checkpoints the split. If a batch times out or truncates and cannot be split further, the worker logs the affected diff section and continues with the remaining batches. When some batches succeed, it posts a labeled partial review with the findings and skipped sections. The commit remains eligible for a full review under the normal retry limit.
 
 **Gateway unreachable after cluster restart**
 ```bash

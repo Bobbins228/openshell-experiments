@@ -21,6 +21,10 @@ class ReviewTruncated(ReviewModelError):
     """The model exhausted its generation budget."""
 
 
+class ReviewTimedOut(ReviewModelError):
+    """The model exceeded its batch timeout."""
+
+
 def _stream_options_supported(base_url: str, rejected: bool = False) -> bool:
     state_dir = os.environ.get("REVIEW_STATE_DIR")
     if state_dir is None:
@@ -100,7 +104,7 @@ def generate_review(prompt: str, model: str, timeout: int, max_output_tokens: in
 
     for event in stream:
         if time.monotonic() - started_at >= timeout:
-            raise ReviewModelError("Model response exceeded review_timeout_seconds.")
+            raise ReviewTimedOut("Model response exceeded the batch timeout.")
         if getattr(event, "usage", None) is not None:
             usage = event.usage
 

@@ -105,6 +105,9 @@ def get_pr_metadata(org: str, repo: str, pr_number: int) -> dict:
     }
 
 
+PARTIAL_REVIEW_MARKER = "<!-- pr-review-agent:partial -->"
+
+
 def get_prior_reviews(org: str, repo: str, pr_number: int) -> list[dict]:
     check_rate_limit()
     pages = json.loads(_gh(

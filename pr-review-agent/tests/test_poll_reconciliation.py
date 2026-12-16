@@ -73,3 +73,24 @@ def test_temporary_deferral_leaves_head_eligible_for_another_poll(executor, monk
     assert not state.is_reviewed(entrypoint.STATE_DIR, *KEY)
     entrypoint._poll_one_repo(REPO, 60, 1)
     assert executor.submit.call_count == 2
+
+
+def test_partial_review_does_not_mark_head_reviewed(executor, monkeypatch):
+    monkeypatch.setattr(entrypoint, "get_prior_reviews", Mock(return_value=[{
+        "commit_id": "abc", "user": {"login": "bot"}, "body": entrypoint.PARTIAL_REVIEW_MARKER,
+    }]))
+    entrypoint._poll_one_repo(REPO, 60, 3)
+    assert executor.submit.call_count == 1
+    assert not state.is_reviewed(entrypoint.STATE_DIR, *KEY)
+
+
+def test_startup_draft_is_reviewed_when_ready_without_a_new_commit(executor):
+    pr = entrypoint.list_open_prs.return_value[0]
+    pr["draft"] = True
+    repo = dict(REPO, backfill=False)
+    entrypoint._poll_one_repo(repo, 60, 1)
+    executor.submit.assert_not_called()
+
+    pr["draft"] = False
+    entrypoint._poll_one_repo(repo, 60, 1)
+    executor.submit.assert_called_once()

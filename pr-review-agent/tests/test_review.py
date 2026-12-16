@@ -210,3 +210,65 @@ def test_optional_pr_fetch_can_fail_without_blocking_review(review_dependencies,
         assert deps["run_git"].call_args.kwargs["timeout"] == 15
     deps["build_related_context"].assert_not_called()
     deps["post_review"].assert_called_once()
+
+
+def test_timed_out_batch_splits_and_resumes_next_poll(monkeypatch):
+    diff = DIFF + DIFF.replace("foo.py", "bar.py")
+    checkpoints = {}
+    requests = []
+    clock = [0]
+
+    def checkpoint(key, value=None):
+        if value is not None:
+            checkpoints[key] = value
+        return checkpoints.get(key)
+
+    def request(prompt, model, timeout, output_tokens):
+        files = tuple(name for name in ("foo.py", "bar.py") if f"diff --git a/{name}" in prompt)
+        requests.append((files, timeout))
+        clock[0] += timeout
+        if len(files) == 2:
+            raise review.ReviewTimedOut("batch timed out")
+        return "No issues found.\n<!-- FINDINGS [] -->"
+
+    monkeypatch.setattr(review.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(review, "_batch_checkpoint", checkpoint)
+    monkeypatch.setattr(review, "_request_review", request)
+    args = (diff, "", "", "model", 20, None, 48000, ("revision",))
+
+    with pytest.raises(SystemExit) as deferred:
+        review._review_batches(*args, batch_timeout=10)
+    assert deferred.value.code == review.os.EX_TEMPFAIL
+
+    _, findings, _, partial = review._review_batches(*args, batch_timeout=10)
+    assert not partial
+    assert findings == []
+    assert requests == [(("foo.py", "bar.py"), 10), (("foo.py",), 10), (("bar.py",), 10)]
+
+
+def test_partial_review_posts_once_and_can_be_completed(review_dependencies, monkeypatch, tmp_path):
+    monkeypatch.setenv("REVIEW_STATE_DIR", str(tmp_path))
+    deps = review_dependencies
+    deps["get_pr_diff"].return_value = DIFF + DIFF.replace("foo.py", "bar.py")
+    deps["generate_review"].side_effect = [
+        review.ReviewTimedOut("batch timed out"),
+        "`client.py` still calls the removed function.\n<!-- FINDINGS [] -->",
+        review.ReviewTimedOut("hunk timed out"),
+        review.ReviewTimedOut("hunk timed out again"),
+        "No issues found.\n<!-- FINDINGS [] -->",
+    ]
+    args = ("example", "project", 7, HEAD_SHA, review.PAYLOAD_DIR,
+            {"review_settings": {"codebase_aware": False, "review_batch_timeout_seconds": 60}})
+
+    assert not review.run_review(*args)
+    body = deps["post_review"].call_args.args[3]
+    assert review.PARTIAL_REVIEW_MARKER in body
+    assert "bar.py" in body
+    assert "`client.py` still calls the removed function." in body
+    assert "No findings in the portions reviewed." not in body
+
+    assert not review.run_review(*args)
+    assert deps["post_review"].call_count == 1
+    assert review.run_review(*args)
+    assert deps["post_review"].call_count == 2
+    assert review.PARTIAL_REVIEW_MARKER not in deps["post_review"].call_args.args[3]

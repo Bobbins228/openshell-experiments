@@ -16,9 +16,11 @@ review_settings:
   model: "rits/zai-org/glm-5-3"
   max_diff_lines: 8000
   max_files_changed: 50
-  review_timeout_seconds: 600
+  review_timeout_seconds: 3000  # per polling cycle
+  review_batch_timeout_seconds: 1200
   max_retries: 3
   max_concurrent_reviews: 1
+  clone_timeout_seconds: 300
   max_queued_reviews: 3
   enmaas_requests_per_hour: 10
   enmaas_max_output_tokens: null  # use the EnMaaS default generation budget

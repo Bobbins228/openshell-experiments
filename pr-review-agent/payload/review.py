@@ -18,8 +18,9 @@ from contextlib import closing
 from itertools import accumulate
 
 from config import load_config
-from github import get_pr_diff, get_pr_metadata, post_review
-from llm import ReviewTruncated, generate_review
+from github import PARTIAL_REVIEW_MARKER, get_pr_diff, get_pr_metadata, post_review
+from llm import ReviewTimedOut, ReviewTruncated, generate_review
+from openai import APITimeoutError
 from repos import RepoLockBusy, repo_dir as _repo_dir, repo_lock
 
 
@@ -520,14 +521,17 @@ def _batch_checkpoint(key: str, value: str | None = None) -> str | None:
         return row[0] if row else None
 
 
-def _review_batches(diff, instructions, context, model, timeout, output_tokens, target, revision):
-    deadline = time.monotonic() + timeout
+def _review_batches(diff, instructions, context, model, timeout, output_tokens, target, revision, *, batch_timeout=1200):
+    batch_timeout = min(timeout, batch_timeout)
+    deadline = None
     annotated, valid_lines = _process_diff(diff)
     sections = _diff_sections(annotated, target)
     batches = _pack_sections(sections, target)
     pending = [(batch, len(batches) > 1) for batch in reversed(batches)]
     prose_parts = {}
     findings = {}
+    completed = 0
+    skipped = []
 
     while pending:
         batch, partial = pending.pop()
@@ -539,32 +543,41 @@ def _review_batches(diff, instructions, context, model, timeout, output_tokens, 
         cached = saved is not None
         try:
             if saved == "":
-                raise ReviewTruncated("Previously truncated batch")
+                raise ReviewTruncated("Previously split batch")
             if saved is None:
-                remaining = int(deadline - time.monotonic())
-                if remaining <= 0:
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + timeout
+                if now + batch_timeout > deadline:
+                    log.info("Deferring review until a polling cycle can give the next batch %ds.", batch_timeout)
                     raise SystemExit(os.EX_TEMPFAIL)
-                saved = _request_review(prompt, model, remaining, output_tokens)
+                saved = _request_review(prompt, model, batch_timeout, output_tokens)
             prose, batch_findings = _parse_output(saved)
             if partial and _FINDINGS_SENTINEL not in saved:
                 raise ValueError("Batch response is missing its FINDINGS block")
             if not saved.strip():
                 raise ValueError("EnMaaS produced empty output")
-        except ReviewTruncated:
+        except (ReviewTruncated, ReviewTimedOut, APITimeoutError) as error:
             pieces = _diff_sections(batch, 0)
             if len(pieces) < 2:
-                raise
+                lines = batch.splitlines()
+                hunk = next((line for line in lines if line.startswith("@@ ")), "")
+                skipped.append(f"{lines[0]} {hunk}".strip())
+                log.warning("Review batch cannot be split further (%s): %s", error, skipped[-1])
+                continue
             _batch_checkpoint(key, "")
             sizes = list(accumulate(map(len, pieces)))
             middle = min(range(1, len(pieces)), key=lambda i: abs(2 * sizes[i - 1] - sizes[-1]))
             pending.append(("".join(pieces[middle:]), True))
             pending.append(("".join(pieces[:middle]), True))
-            log.info("Retrying truncated review batch in two smaller requests.")
+            if not cached:
+                log.info("Splitting review batch after %s.", type(error).__name__)
             continue
 
+        completed += 1
         if not cached:
             _batch_checkpoint(key, saved)
-        if prose:
+        if prose and prose not in ("No issues found.", "See the inline findings."):
             prose_parts[prose] = None
         for finding in batch_findings:
             identity = (finding["file"], finding["line"], finding["body"])
@@ -573,7 +586,17 @@ def _review_batches(diff, instructions, context, model, timeout, output_tokens, 
     prose = "\n\n".join(prose_parts) or (
         "See the inline findings." if findings else "No issues found."
     )
-    return prose, list(findings.values()), valid_lines
+    if skipped:
+        if not completed:
+            raise RuntimeError("No review batches completed.")
+        coverage = "\n".join(f"- `{section}`" for section in skipped)
+        summary = f"**Partial review** · {completed} batches reviewed, {len(skipped)} skipped."
+        if not findings and not prose_parts:
+            summary += " No findings in the portions reviewed."
+        prose = f"{PARTIAL_REVIEW_MARKER}\n{summary}\n\nSkipped diff sections\n{coverage}"
+        if prose_parts:
+            prose += "\n\n" + "\n\n".join(prose_parts)
+    return prose, list(findings.values()), valid_lines, bool(skipped)
 
 
 def run_review(org: str, repo: str, pr_number: int, head_sha: str,
@@ -670,10 +693,11 @@ def run_review(org: str, repo: str, pr_number: int, head_sha: str,
 
     instructions = render_instructions(template, org, repo, pr_number, meta["title"])
     try:
-        prose, findings, valid_lines = _review_batches(
+        prose, findings, valid_lines, partial = _review_batches(
             diff, instructions, context_text, model, timeout, max_output_tokens,
             max(1, review_cfg.get("review_batch_diff_chars", 48000)),
             (org, repo, pr_number, head_sha, meta["base_sha"]),
+            batch_timeout=review_cfg.get("review_batch_timeout_seconds", 1200),
         )
     except Exception as e:
         log.error("Review generation failed: %s", e)
@@ -688,8 +712,19 @@ def run_review(org: str, repo: str, pr_number: int, head_sha: str,
             loc = f"`{f.get('file')}:{f.get('line')}`" if f.get("file") else ""
             prose += f"\n\n{loc}\n\n{_render_finding(f)}" if loc else f"\n\n{_render_finding(f)}"
 
+    partial_key = hashlib.sha256(
+        json.dumps(["partial-review-posted", org, repo, pr_number, head_sha, meta["base_sha"]]).encode()
+    ).hexdigest()
+    if partial and _batch_checkpoint(partial_key) is not None:
+        log.info("Partial review already posted for %s/%s#%s.", org, repo, pr_number)
+        return False
+
     log.info("Posting review: %d inline comment(s).", len(inline_comments))
     publish_review(prose, inline_comments or None)
+    if partial:
+        _batch_checkpoint(partial_key, "posted")
+        log.warning("Partial review posted for %s/%s#%s.", org, repo, pr_number)
+        return False
     log.info("Review posted for %s/%s#%s.", org, repo, pr_number)
     return True
 

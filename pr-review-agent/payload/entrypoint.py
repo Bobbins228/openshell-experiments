@@ -16,8 +16,8 @@ PAYLOAD_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(PAYLOAD_DIR, "lib"))
 
 from config import load_config
-from github import list_open_prs, should_skip_pr, get_prior_reviews
-from repos import clone_or_fetch
+from github import PARTIAL_REVIEW_MARKER, list_open_prs, should_skip_pr, get_prior_reviews
+from repos import CLONE_TIMEOUT_SECONDS, clone_or_fetch
 from state import (
     cleanup,
     get_failure_count,
@@ -121,7 +121,9 @@ def _review_and_record(
             in_flight.discard(key)
 
 
-def _poll_one_repo(r: dict, review_timeout: int, max_retries: int) -> None:
+def _poll_one_repo(
+    r: dict, review_timeout: int, max_retries: int, *, clone_timeout: int = CLONE_TIMEOUT_SECONDS,
+) -> None:
     org = r["org"]
     repo = r["repo"]
     ignore_drafts = r.get("ignore_drafts", True)
@@ -130,7 +132,7 @@ def _poll_one_repo(r: dict, review_timeout: int, max_retries: int) -> None:
     log.info("Polling %s/%s...", org, repo)
 
     try:
-        clone_or_fetch(org, repo, REPOS_BASE)
+        clone_or_fetch(org, repo, REPOS_BASE, clone_timeout=clone_timeout)
     except Exception as e:
         log.error("Fetch failed for %s/%s: %s", org, repo, e)
         return
@@ -147,6 +149,7 @@ def _poll_one_repo(r: dict, review_timeout: int, max_retries: int) -> None:
     if not os.path.exists(baseline_path):
         baseline = {} if r.get("backfill", False) else {
             str(pr["number"]): pr["head_sha"] for pr in prs
+            if not ignore_drafts or not pr["draft"]
         }
         with open(baseline_path + ".tmp", "w") as f:
             json.dump(baseline, f)
@@ -194,6 +197,7 @@ def _poll_one_repo(r: dict, review_timeout: int, max_retries: int) -> None:
                 if BOT_LOGIN and any(
                     rev.get("commit_id") == head_sha
                     and rev.get("user", {}).get("login") == BOT_LOGIN
+                    and PARTIAL_REVIEW_MARKER not in (rev.get("body") or "")
                     for rev in prior
                 ):
                     log.info(
@@ -271,6 +275,7 @@ def main() -> int:
     repos = config.get("repos", [])
     polling_interval = config.get("polling_interval_seconds", 120)
     review_cfg = config.get("review_settings", {})
+    clone_timeout = review_cfg.get("clone_timeout_seconds", CLONE_TIMEOUT_SECONDS)
     max_concurrent = review_cfg.get("max_concurrent_reviews", 3)
     max_outstanding = max_concurrent + review_cfg.get("max_queued_reviews", 3)
 
@@ -279,7 +284,7 @@ def main() -> int:
     log.info("Performing initial clone of %d repo(s)...", len(repos))
     for r in repos:
         try:
-            clone_or_fetch(r["org"], r["repo"], REPOS_BASE)
+            clone_or_fetch(r["org"], r["repo"], REPOS_BASE, clone_timeout=clone_timeout)
         except Exception as e:
             log.warning("Initial clone failed for %s/%s: %s", r["org"], r["repo"], e)
 
@@ -311,7 +316,7 @@ def main() -> int:
             offset = poll_iteration % len(repos)
             for r in repos[offset:] + repos[:offset]:
                 try:
-                    _poll_one_repo(r, review_timeout, max_retries)
+                    _poll_one_repo(r, review_timeout, max_retries, clone_timeout=clone_timeout)
                 except Exception:
                     log.exception("Unexpected error polling %s/%s.", r["org"], r["repo"])
         poll_iteration += 1

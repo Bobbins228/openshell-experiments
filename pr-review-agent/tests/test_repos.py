@@ -7,14 +7,14 @@ import repos
 
 
 @pytest.mark.parametrize("existing,failed_command", [(False, 1), (True, 1), (True, 2)])
-def test_interrupted_git_is_recloned_next_poll(tmp_path, monkeypatch, existing, failed_command):
+def test_interrupted_git_recovers_next_poll(tmp_path, monkeypatch, existing, failed_command):
     dest = tmp_path / "org" / "repo"
     if existing:
         (dest / ".git").mkdir(parents=True)
     calls = []
 
-    def git(args):
-        calls.append(args)
+    def git(args, **kwargs):
+        calls.append((args, kwargs))
         if len(calls) == failed_command:
             (dest / ".git").mkdir(parents=True, exist_ok=True)
             (dest / ".git" / "index.lock").touch()
@@ -23,10 +23,15 @@ def test_interrupted_git_is_recloned_next_poll(tmp_path, monkeypatch, existing, 
     monkeypatch.setattr(repos, "run_git", git)
     with pytest.raises(subprocess.TimeoutExpired):
         repos.clone_or_fetch("org", "repo", str(tmp_path))
-    assert not dest.exists()
-    monkeypatch.setattr(repos, "run_git", lambda args: calls.append(args))
-    repos.clone_or_fetch("org", "repo", str(tmp_path))
-    assert calls[-1][1] == "clone"
+    assert dest.exists() == existing
+    assert not (dest / ".git" / "index.lock").exists()
+    repos.clone_or_fetch("org", "repo", str(tmp_path), clone_timeout=420)
+    if existing:
+        assert [args[3] for args, _ in calls[failed_command:]] == ["fetch", "checkout"]
+    else:
+        assert calls[-1][0][1] == "clone"
+        assert calls[-1][1] == {"timeout": 420}
+    assert calls[0][1] == ({} if existing else {"timeout": 300})
 
 
 def test_poll_does_not_modify_a_clone_in_use(tmp_path, monkeypatch):

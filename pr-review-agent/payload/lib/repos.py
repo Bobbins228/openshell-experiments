@@ -8,6 +8,7 @@ from contextlib import contextmanager
 
 log = logging.getLogger("repos")
 GIT_TIMEOUT_SECONDS = 60
+CLONE_TIMEOUT_SECONDS = 300
 
 
 class RepoLockBusy(BlockingIOError):
@@ -50,7 +51,9 @@ def run_git(args: list[str], *, timeout: int = GIT_TIMEOUT_SECONDS) -> bytes:
     return stdout
 
 
-def clone_or_fetch(org: str, repo: str, repos_base: str) -> None:
+def clone_or_fetch(
+    org: str, repo: str, repos_base: str, *, clone_timeout: int = CLONE_TIMEOUT_SECONDS,
+) -> None:
     dest = os.path.join(repos_base, org, repo)
     with repo_lock(org, repo, repos_base, blocking=False):
         cloning = not os.path.isdir(os.path.join(dest, ".git"))
@@ -59,14 +62,19 @@ def clone_or_fetch(org: str, repo: str, repos_base: str) -> None:
                 log.info("Cloning %s/%s...", org, repo)
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 run_git(["git", "clone", "--depth=1",
-                         f"https://github.com/{org}/{repo}.git", dest])
+                         f"https://github.com/{org}/{repo}.git", dest], timeout=clone_timeout)
             else:
                 log.info("Fetching %s/%s...", org, repo)
                 run_git(["git", "-C", dest, "fetch", "--prune", "--depth=1", "origin"])
                 run_git(["git", "-C", dest, "checkout", "FETCH_HEAD"])
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
-            # An interrupted Git operation may leave locks or an incomplete clone.
-            # Reviews hold the same lock while using this clone.
-            if os.path.exists(dest):
+            # Remove incomplete clones so the next poll can retry.
+            if cloning and os.path.exists(dest):
                 shutil.rmtree(dest)
+            elif not cloning:
+                for lock_name in ("index.lock", "shallow.lock", "FETCH_HEAD.lock"):
+                    try:
+                        os.unlink(os.path.join(dest, ".git", lock_name))
+                    except FileNotFoundError:
+                        pass
             raise
