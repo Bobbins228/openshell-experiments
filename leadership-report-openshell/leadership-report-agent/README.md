@@ -147,7 +147,7 @@ The push script formats this into the Google Doc with a date header, summary par
 | `FETCH_FAILED: Access denied (403)` | Check `GOOGLE_QUOTA_PROJECT` is set and valid |
 | `LLM_FAILED: Cannot reach inference endpoint` | Check `OPENAI_BASE_URL` and network connectivity to EnMaaS |
 | `LLM_FAILED: Model returned invalid JSON` | Model may not support JSON mode well — try a larger model |
-| `PUSH_FAILED: Could not find insertion point` | The doc's "Purpose" section was removed or changed |
+| `PUSH_FAILED: Could not find insertion point` | Restore a paragraph containing "Please add the current date" in the output doc |
 
 ## Standalone Modules
 

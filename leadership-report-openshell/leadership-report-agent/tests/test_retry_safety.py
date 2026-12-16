@@ -61,11 +61,16 @@ class PublishRetryTests(unittest.TestCase):
             calls.append((method, body))
             if len(calls) == 1:
                 return self.doc
-            if method == "POST":
+            if len(calls) == 2:
                 raise AgentError("timeout", retriable=True)
+            if method == "POST":
+                return {}
             return {"revisionId": "revision-2", "namedRanges": {self.marker: {}}}
         self.run_push(api)
-        self.assertEqual([method for method, _ in calls], ["GET", "POST", "GET"])
+        self.assertEqual([method for method, _ in calls], ["GET", "POST", "GET", "POST"])
+        self.assertEqual(calls[-1][1], {
+            "requests": [{"deleteNamedRange": {"name": self.marker}}],
+        })
         body = calls[1][1]
         self.assertEqual(body["writeControl"]["requiredRevisionId"], "revision-1")
         self.assertEqual(body["requests"][1]["createNamedRange"]["name"], self.marker)
@@ -80,7 +85,10 @@ class PublishRetryTests(unittest.TestCase):
                 raise AgentError("timeout", retriable=True)
             return {}
         sleep = self.run_push(api)
-        self.assertEqual(len(posts), 2)
+        self.assertEqual(len(posts), 3)
+        self.assertEqual(posts[-1], {
+            "requests": [{"deleteNamedRange": {"name": self.marker}}],
+        })
         self.assertEqual(posts[0], posts[1])
         sleep.assert_called_once_with(30)
 
@@ -91,11 +99,19 @@ class PublishRetryTests(unittest.TestCase):
             count += 1
             if count in (1, 3):
                 return self.doc
+            if count == 6:
+                self.assertEqual(body, {"requests": [{"deleteNamedRange": {"name": self.marker}}]})
+                return {}
             if method == "POST":
                 raise AgentError("timeout or revision conflict", retriable=count == 2)
             return {"revisionId": "revision-2", "namedRanges": {self.marker: {}}}
         self.run_push(api)
-        self.assertEqual(count, 5)
+        self.assertEqual(count, 6)
+
+    def test_cleanup_failure_preserves_success(self):
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.run_push([self.doc, {}, AgentError("timeout", retriable=True)])
+        self.assertIn(f"Could not remove publish marker {self.marker}", stderr.getvalue())
 
     def test_unknown_outcome_never_retries_pipeline(self):
         count = 0

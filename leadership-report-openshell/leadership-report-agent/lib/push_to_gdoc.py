@@ -69,7 +69,7 @@ def _find_insert_index(doc: dict) -> int:
 
     raise AgentError(
         "Could not find insertion point in document. "
-        "The 'Purpose of the document' block may have been removed or changed.",
+        "Add a paragraph containing 'Please add the current date' to the output document.",
         retriable=False,
     )
 
@@ -204,6 +204,14 @@ def push_report(report: dict) -> None:
                 f"Publish outcome unknown or rejected; inspect the Google Doc before retrying. "
                 f"Marker: {marker}. Original error: {error}", retriable=False,
             ) from error
+    # Remove only this publish's marker once the write is confirmed.
+    # A cleanup failure must never cause the report to be published again.
+    try:
+        google_api_request("POST", url, headers, {
+            "requests": [{"deleteNamedRange": {"name": marker}}],
+        })
+    except AgentError as error:
+        print(f"Could not remove publish marker {marker}: {error}", file=sys.stderr)
     print(f"PUSH_OK: Report for {report['date']} added to doc {doc_id}.")
 
 
